@@ -134,7 +134,7 @@ fn visitable_group_two() {
     }
 
     #[visitable_group(
-        visitor(drive_expr_two(&two ExprTwoVisitor)),
+        visitor(drive_expr_two(&two ExprTwoVisitor), bounds(Visitor<Break: OrdMismatch>)),
         skip(usize),
         drive(for<T: ExprVisitable> Box<T>),
         override(Expr),
@@ -274,4 +274,92 @@ fn visitable_group_two_override_skip() {
     let mut v = EqChecker { called: false };
     assert!(v.visit(&a, &c).is_break());
     assert!(v.called);
+}
+
+#[test]
+fn lockstep_agrees_with_derived_ord() {
+    use std::cmp::Ordering;
+
+    #[derive(DriveTwo, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(i16)]
+    enum Value {
+        Pair(u8, u8) = 7,
+        List(Vec<u8>) = -3,
+        Outcome(Result<u8, u8>),
+    }
+
+    #[visitable_group(
+        visitor(compare(&two Compare)),
+        drive(Value, Vec<u8>, Result<u8, u8>),
+        skip_but_ord(u8),
+    )]
+    trait Comparable {}
+
+    struct CompareVisitor;
+    impl Visitor for CompareVisitor {
+        type Break = Ordering;
+    }
+    impl Compare for CompareVisitor {}
+
+    use Value::*;
+    let values = [
+        Pair(0, 9),
+        Pair(1, 0),
+        Pair(1, 1),
+        List(vec![]),
+        List(vec![1]),
+        List(vec![0, 9]),
+        List(vec![1, 0]),
+        Outcome(Ok(9)),
+        Outcome(Err(0)),
+    ];
+    for x in &values {
+        for y in &values {
+            let order = CompareVisitor
+                .visit(x, y)
+                .break_value()
+                .unwrap_or(Ordering::Equal);
+            assert_eq!(order, x.cmp(y));
+        }
+    }
+}
+
+#[test]
+fn infallible_lockstep() {
+    #[derive(DriveTwo)]
+    struct Shape([(); 2]);
+
+    #[visitable_group(
+        visitor(walk(&two Walk), infallible),
+        drive(Shape, [(); 2], ()),
+    )]
+    trait Visitable {}
+
+    struct Walker;
+    impl Walk for Walker {}
+    Walker.visit_by_val(&Shape([(); 2]), &Shape([(); 2]));
+}
+
+#[test]
+fn lockstep_partial_order() {
+    use std::cmp::Ordering::*;
+    #[visitable_group(
+        visitor(compare(&two Compare)),
+        skip_but_partial_ord(f32),
+        drive(f64),
+        skip_but_ord(u8),
+    )]
+    trait Comparable {}
+
+    struct CompareVisitor;
+    impl Visitor for CompareVisitor {
+        type Break = Option<std::cmp::Ordering>;
+    }
+    impl Compare for CompareVisitor {}
+
+    assert_eq!(CompareVisitor.visit(&0.0f32, &-0.0), Continue(()));
+    assert_eq!(CompareVisitor.visit(&f32::NAN, &f32::NAN), Break(None));
+    assert_eq!(CompareVisitor.visit(&1.0f64, &2.0), Break(Some(Less)));
+    assert_eq!(CompareVisitor.visit(&f64::NAN, &0.0), Break(None));
+    assert_eq!(CompareVisitor.visit(&2u8, &1), Break(Some(Greater)));
 }

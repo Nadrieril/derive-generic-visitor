@@ -326,8 +326,12 @@
 //!   - the optional `bounds(...)` adds super trait bounds to the generated `TraitName` trait.
 //! - `drive(Ty)` and `skip(Ty)`: behave the same as their counterparts in the `Visit` and `VisitMut`
 //!     derives described above.
-//! - `skip_but_eq(Ty)`: behaves like `skip(Ty)` for normal visitors, and compares the two values
-//!     with [`PartialEq::eq`] and breaks if they differ for lockstep visitors.
+//! - `skip_but_eq(Ty)`: behaves like `skip(Ty)` for normal visitors, and for lockstep visitors it
+//!     compares the two values with [`PartialEq::eq`] and breaks if they differ.
+//! - `skip_but_partial_ord(Ty)` behaves like `skip(Ty)` for normal visitors, and for lockstep visitors it
+//!     compares the two values with [`PartialOrd::partial_cmp`].
+//! - `skip_but_ord(Ty)` behaves like `skip(Ty)` for normal visitors, and for lockstep visitors it
+//!     compares the two values with [`Ord::cmp`].
 //! - `override(Ty)`: generates `enter_ty` and `exit_ty` methods that do nothing, and a `visit_ty`
 //!     method that calls `enter_ty`, recurses with `self.visit_inner()?`, then calls `exit_ty`.
 //! - `override_skip(Ty)`: similar to `override(Ty)`, but the default implementation does nothing, and no `enter_Ty` or `exit_Ty` methods are generated.
@@ -345,16 +349,116 @@
 //! The structure matches what we've seen so far: `DriveTwo` represents a type that can be
 //! lockstep-visited, and `VisitTwo` represents the corresponding visitors. Both can be derived,
 //! and support the same option as their normal counterparts. There is no mutable version of this
-//! visitor, under the assumption that it's not as useful. `DriveTwo` on a simple value like `u32`
-//! just compares for equality.
+//! visitor, under the assumption that it's not as useful.
+//!
+//! The part that's special is what happens when the values differ. In that case, the `DriveTwo`
+//! type must create a value of type `V::Break`. For this, it will add a bound on `V::Break` that
+//! allows it to express why there was a mismatch: if the mismatch comes with some notion of order
+//! (like between enum discriminants, or integers), it will use `OrdMismatch`, and if they're not
+//! simply `PartialEqMismatch`. That way a mismatch can carry more information than simply "values
+//! did not match".
 //!
 //! Lockstep visitors are supported by the `visitable_group` macro by writing `&two TraitName`
 //! where you would write `&TraitName`/`&mut TraitName`. Using `skip_but_eq(Ty)` instead of `skip`
 //! and avoiding `drive(skip)` turns the lockstep visitor into a `PartialEq::eq` substitute, that
-//! can be overriden to make "equality modulo" comparisons.
+//! can be overriden to make "equality modulo" comparisons. Using `skip_but_ord(Ty)` or
+//! `skip_but_partial_ord(Ty)` respectively turns it into a `Ord`/`PartialOrd` substitute that can
+//! to "ordering modulo". The derives and implementations are tuned to match the built-in or
+//! derived `PartialEq`/`PartialOrd`/`Ord` behavior of types.
+//!
+//! ```rust
+//! use derive_generic_visitor::*;
+//! use std::cmp::Ordering;
+//!
+//! #[derive(DriveTwo, PartialEq, Eq, PartialOrd, Ord)]
+//! enum Term {
+//!     Var(char),
+//!     Lam(char, Box<Term>),
+//!     App(Box<Term>, Box<Term>),
+//! }
+//!
+//! #[visitable_group(
+//!     visitor(compare(&two Comparator)),
+//!     override(Term),
+//!     drive(Box<Term>),
+//!     skip_but_ord(char),
+//! )]
+//! trait Comparable {}
+//!
+//! /// Compare two values using a comparator.
+//! fn cmp(mut v: impl Comparator<Break = Ordering>, a: &Term, b: &Term) -> Ordering {
+//!     v.visit(a, b).break_value().unwrap_or(Ordering::Equal)
+//! }
+//!
+//! /// The unoverrident comparator compares using the same order as derived `PartialEq`/`Ord`.
+//! struct Structural;
+//! impl Visitor for Structural { type Break = Ordering; }
+//! impl Comparator for Structural {}
+//!
+//! /// This comparator compares using alpha-equivalence, i.e. up to renaming variables.
+//! #[derive(Default)]
+//! struct Alpha {
+//!     left: Vec<char>,
+//!     right: Vec<char>,
+//! }
+//!
+//! #[derive(PartialEq, Eq, PartialOrd, Ord)]
+//! enum Variable {
+//!     /// The variable was found in the nth innermost binder.
+//!     Bound(usize),
+//!     /// The variable was not found in the binders.
+//!     Free(char),
+//! }
+//!
+//! impl Alpha {
+//!     /// Find which binder in scope this name refers to.
+//!     fn resolve(name: char, binders: &[char]) -> Variable {
+//!         match binders.iter().rev().position(|&bound| bound == name) {
+//!             Some(index) => Variable::Bound(index),
+//!             None => Variable::Free(name),
+//!         }
+//!     }
+//! }
+//!
+//! impl Visitor for Alpha { type Break = Ordering; }
+//! impl Comparator for Alpha {
+//!     fn visit_term(&mut self, a: &Term, b: &Term) -> ControlFlow<Self::Break> {
+//!         match (a, b) {
+//!             (Term::Var(x), Term::Var(y)) => {
+//!                 let order = Alpha::resolve(*x, &self.left).cmp(&Alpha::resolve(*y, &self.right));
+//!                 Self::Break::from_ordering(order)
+//!             }
+//!             (Term::Lam(x, body), Term::Lam(y, other_body)) => {
+//!                 self.left.push(*x);
+//!                 self.right.push(*y);
+//!                 let result = self.visit(body, other_body);
+//!                 self.left.pop();
+//!                 self.right.pop();
+//!                 result
+//!             }
+//!             _ => self.visit_inner(a, b),
+//!         }
+//!     }
+//! }
+//!
+//! use Term::*;
+//! // λ$var. $var z
+//! let term_with_hole = |x| Lam(x, Box::new(App(Box::new(Var(x)), Box::new(Var('z')))));
+//! let a = term_with_hole('x'); // λx. x z
+//! let b = term_with_hole('y'); // λy. y z
+//! assert_eq!(a.cmp(&b), Ordering::Less);
+//! assert_eq!(cmp(Structural, &a, &b), a.cmp(&b));
+//! assert_eq!(cmp(Alpha::default(), &a, &b), Ordering::Equal);
+//!
+//! // Renaming the binder to z captures the formerly free z, which makes this a different term
+//! // than before.
+//! let captured = term_with_hole('z'); // λz. z z
+//! assert_eq!(cmp(Alpha::default(), &captured, &a), Ordering::Less);
+//! ```
 pub use derive_generic_visitor_macros::{
     visitable_group, Drive, DriveMut, DriveTwo, Visit, VisitMut, VisitTwo, Visitor,
 };
+use std::cmp::Ordering;
 pub use std::convert::Infallible;
 pub use std::ops::ControlFlow;
 pub use ControlFlow::{Break, Continue};
@@ -427,17 +531,42 @@ pub trait DriveMut<'s, V: Visitor> {
     fn drive_inner_mut(&'s mut self, v: &mut V) -> ControlFlow<V::Break>;
 }
 
-/// A visitor that can visit two instances of `T` in lockstep. If the values don't match up, this
-/// returns `Break(Default::default())`.
-pub trait VisitTwo<'a, T: ?Sized>: Visitor<Break: Default> {
+/// A break value that can be used to indicate when two values visited in lockstep do not match.
+pub trait PartialEqMismatch: Sized {
+    /// Value that indicates that the two visited values did not match.
+    fn unequal() -> Self;
+}
+
+/// A break value that can be used to indicate when two values visited in lockstep do not match, in
+/// a case where the mismatch comes with ordering information.
+pub trait PartialOrdMismatch: Sized {
+    /// Continue on equal values, or break if the values differ.
+    fn from_partial_ordering(order: Option<Ordering>) -> ControlFlow<Self>;
+}
+
+/// A break value that can be used to indicate when two values visited in lockstep do not match, in
+/// a case where the mismatch comes with ordering information.
+pub trait OrdMismatch: Sized {
+    /// Continue on equal values, or break if the values differ.
+    fn from_ordering(order: Ordering) -> ControlFlow<Self>;
+}
+
+/// A visitor that can visit two instances of `T` in lockstep.
+pub trait VisitTwo<'a, T: ?Sized>: Visitor {
     /// Visit this value.
     fn visit(&mut self, _: &'a T, _: &'a T) -> ControlFlow<Self::Break>;
 }
 
-/// A type that where we can visit to instances in lockstep.
+/// A type whose instances can be visited in lockstep.
+///
+/// When the values do not match, the type will record the mismatch by creating a value of type
+/// `V::Break`. For this, it will use one of [`PartialEqMismatch`], [`PartialOrdMismatch`] or
+/// [`OrdMismatch`], depending on whether the mismatch comes with an additional meaning wrt order.
+/// The derive and basic impls are made to match the built-in `Ord`/`PartialOrd`/`PartialEq`
+/// behavior.
 pub trait DriveTwo<'s, V: Visitor> {
     /// Call `v.visit()` on the immediate contents of `self` and `other`, if they correspond. If
-    /// the values don't match up, this returns `Break(Default::default())`.
+    /// the values don't match up, break with a value that records the mismatch.
     fn drive_two_inner(&'s self, other: &'s Self, v: &mut V) -> ControlFlow<V::Break>;
 }
 
@@ -479,15 +608,16 @@ pub fn drive_iter_two<'a, C, D, T, V>(
 where
     C: IntoIterator<Item = &'a T>,
     D: IntoIterator<Item = &'a T>,
-    V: VisitTwo<'a, T>,
+    V: VisitTwo<'a, T, Break: OrdMismatch>,
     T: 'a,
 {
     use itertools::Itertools;
     for eob in left.into_iter().zip_longest(right) {
-        match eob.both() {
-            Some((x, y)) => v.visit(x, y)?,
-            // The iterators don't have the same length.
-            None => return Break(Default::default()),
+        use itertools::EitherOrBoth::*;
+        match eob {
+            Both(x, y) => v.visit(x, y)?,
+            Left(_) => return V::Break::from_ordering(Ordering::Greater),
+            Right(_) => return V::Break::from_ordering(Ordering::Less),
         }
     }
     Continue(())

@@ -6,9 +6,32 @@ use crate::{GenericTy, Names};
 
 enum TyVisitKind {
     Skip,
-    SkipButEq,
+    Compare(Comparison),
     Drive,
     Override { skip: bool, name: Ident },
+}
+
+// In increasing order of the requirements on the visitor's break type.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Comparison {
+    Ord,
+    PartialOrd,
+    PartialEq,
+}
+
+impl Comparison {
+    fn trait_name(self) -> Ident {
+        let name = match self {
+            Self::Ord => "Ord",
+            Self::PartialOrd => "PartialOrd",
+            Self::PartialEq => "PartialEq",
+        };
+        Ident::new(name, Span::call_site())
+    }
+
+    fn mismatch(self) -> Ident {
+        Ident::new(&format!("{}Mismatch", self.trait_name()), Span::call_site())
+    }
 }
 
 struct VisitorDef {
@@ -36,7 +59,7 @@ mod parse {
     };
 
     use crate::{
-        visitable_group::{TyVisitKind, VisitorDef},
+        visitable_group::{Comparison, TyVisitKind, VisitorDef},
         NamedGenericTy,
     };
 
@@ -45,6 +68,8 @@ mod parse {
         syn::custom_keyword!(drive);
         syn::custom_keyword!(skip);
         syn::custom_keyword!(skip_but_eq);
+        syn::custom_keyword!(skip_but_ord);
+        syn::custom_keyword!(skip_but_partial_ord);
         syn::custom_keyword!(infallible);
         syn::custom_keyword!(override_skip);
         syn::custom_keyword!(bounds);
@@ -85,6 +110,8 @@ mod parse {
     enum VisitableTypeKind {
         Skip(kw::skip),
         SkipButEq(kw::skip_but_eq),
+        SkipButOrd(kw::skip_but_ord),
+        SkipButPartialOrd(kw::skip_but_partial_ord),
         Drive(kw::drive),
         Override(Token![override]),
         OverrideSkip(kw::override_skip),
@@ -146,6 +173,18 @@ mod parse {
             } else if lookahead.peek(kw::skip_but_eq) {
                 MacroArg::SetVisitableTypes {
                     kind: VisitableTypeKind::SkipButEq(input.parse()?),
+                    paren: parenthesized!(content in input),
+                    tys: Punctuated::parse_terminated(&content)?,
+                }
+            } else if lookahead.peek(kw::skip_but_ord) {
+                MacroArg::SetVisitableTypes {
+                    kind: VisitableTypeKind::SkipButOrd(input.parse()?),
+                    paren: parenthesized!(content in input),
+                    tys: Punctuated::parse_terminated(&content)?,
+                }
+            } else if lookahead.peek(kw::skip_but_partial_ord) {
+                MacroArg::SetVisitableTypes {
+                    kind: VisitableTypeKind::SkipButPartialOrd(input.parse()?),
                     paren: parenthesized!(content in input),
                     tys: Punctuated::parse_terminated(&content)?,
                 }
@@ -232,7 +271,11 @@ mod parse {
                         for ty in tys {
                             let kind = match kind {
                                 Skip(_) => TyVisitKind::Skip,
-                                SkipButEq(_) => TyVisitKind::SkipButEq,
+                                SkipButEq(_) => TyVisitKind::Compare(Comparison::PartialEq),
+                                SkipButOrd(_) => TyVisitKind::Compare(Comparison::Ord),
+                                SkipButPartialOrd(_) => {
+                                    TyVisitKind::Compare(Comparison::PartialOrd)
+                                }
                                 Drive(_) => TyVisitKind::Drive,
                                 Override(_) => TyVisitKind::Override {
                                     skip: false,
@@ -299,13 +342,11 @@ pub fn impl_visitable_group(options: Options, mut item: ItemTrait) -> Result<Tok
         .map(|(ty, kind)| {
             let mut generics = ty.generics.clone();
             let ty = &ty.ty;
-            if matches!(kind, TyVisitKind::SkipButEq)
-                && visitor_traits.iter().any(|(v, _)| v.is_two)
-            {
-                generics
-                    .make_where_clause()
-                    .predicates
-                    .push(parse_quote!(#ty: ::std::cmp::PartialEq));
+            if visitor_traits.iter().any(|(v, _)| v.is_two) {
+                if let TyVisitKind::Compare(comparison) = kind {
+                    let bound = comparison.trait_name();
+                    generics.make_where_clause().predicates.push(parse_quote!(#ty: ::std::cmp::#bound));
+                }
             }
             let (impl_generics, _, where_clause) = generics.split_for_impl();
             let mut timpl: ItemImpl = parse_quote! {
@@ -324,17 +365,23 @@ pub fn impl_visitable_group(options: Options, mut item: ItemTrait) -> Result<Tok
                 let other_arg = is_two.then(|| quote!(, other));
                 let return_type = faillible.then_some(quote!(-> #control_flow<V::Break>));
                 let body = match kind {
-                    TyVisitKind::SkipButEq if *is_two => quote! {
+                    TyVisitKind::Compare(Comparison::Ord) if *is_two => quote! {
+                        ::derive_generic_visitor::OrdMismatch::from_ordering(::std::cmp::Ord::cmp(self, other))
+                    },
+                    TyVisitKind::Compare(Comparison::PartialOrd) if *is_two => quote! {
+                        ::derive_generic_visitor::PartialOrdMismatch::from_partial_ordering(::std::cmp::PartialOrd::partial_cmp(self, other))
+                    },
+                    TyVisitKind::Compare(Comparison::PartialEq) if *is_two => quote! {
                         if ::std::cmp::PartialEq::eq(self, other) {
                             #control_flow::Continue(())
                         } else {
-                            #control_flow::Break(::std::default::Default::default())
+                            #control_flow::Break(::derive_generic_visitor::PartialEqMismatch::unequal())
                         }
                     },
-                    TyVisitKind::Skip | TyVisitKind::SkipButEq if *faillible => {
+                    TyVisitKind::Skip | TyVisitKind::Compare(_) if *faillible => {
                         quote!( #control_flow::Continue(()) )
                     }
-                    TyVisitKind::Skip | TyVisitKind::SkipButEq => quote!(),
+                    TyVisitKind::Skip | TyVisitKind::Compare(_) => quote!(),
                     TyVisitKind::Drive => quote!(v.visit_inner(self #other_arg)),
                     TyVisitKind::Override { name, .. } => {
                         let method = Ident::new(&format!("visit_{name}"), Span::call_site());
@@ -480,14 +527,30 @@ pub fn impl_visitable_group(options: Options, mut item: ItemTrait) -> Result<Tok
         };
 
         // Visitor trait supertrait constraints.
-        let visitor_constraints = if *is_two {
-            // VisitTwo requires Break: Default.
-            Some(quote!(Visitor<Break: Default>))
-        } else {
-            faillible.then_some(quote!(Visitor))
-        }
-        .into_iter()
-        .chain(super_bounds.iter().map(|b| quote!(#b)));
+        let visitor_constraints = faillible
+            .then(|| {
+                let mismatch = if *is_two {
+                    // Bound the `Break` type so that we can call all the `skip_but_foo` visitors
+                    // we need to.
+                    options
+                        .tys
+                        .iter()
+                        .filter_map(|(_, kind)| match kind {
+                            TyVisitKind::Compare(comparison) => Some(comparison),
+                            _ => None,
+                        })
+                        .max()
+                        .map(|comparison| {
+                            let bound = comparison.mismatch();
+                            quote!(<Break: ::derive_generic_visitor::#bound>)
+                        })
+                } else {
+                    None
+                };
+                quote!(Visitor #mismatch)
+            })
+            .into_iter()
+            .chain(super_bounds.iter().map(|b| quote!(#b)));
 
         // Generate `visit`, `visit_by_val`, and optionally `visit_by_val_infallible`.
         let y_param_vis = is_two.then(|| quote!(, y: & #mutability T));
@@ -506,7 +569,7 @@ pub fn impl_visitable_group(options: Options, mut item: ItemTrait) -> Result<Tok
         let visit_by_val_body = if *faillible {
             quote!(self.visit(x #y_arg_vis).map_continue(|()| self))
         } else {
-            quote!( self.visit(x); self )
+            quote!( self.visit(x #y_arg_vis); self )
         };
         let visit_by_val_method = quote! {
             /// Convenience alias for method chaining.
@@ -517,15 +580,15 @@ pub fn impl_visitable_group(options: Options, mut item: ItemTrait) -> Result<Tok
                 #visit_by_val_body
             }
         };
-        let visit_by_val_infallible = if *faillible && !*is_two {
+        let visit_by_val_infallible = if *faillible {
             Some(quote!(
                 /// Convenience when the visitor does not return early.
                 #[inline]
-                fn visit_by_val_infallible<T: #trait_name>(self, x: & #mutability T) -> Self
+                fn visit_by_val_infallible<T: #trait_name>(self, x: & #mutability T #y_param_vis) -> Self
                 where
                     Self: #the_visitor_trait<Break=::std::convert::Infallible> + Sized,
                 {
-                    match self.visit_by_val(x) {
+                    match self.visit_by_val(x #y_arg_vis) {
                         #control_flow::Continue(x) => x,
                     }
                 }

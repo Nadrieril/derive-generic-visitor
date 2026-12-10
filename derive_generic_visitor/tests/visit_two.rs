@@ -230,8 +230,12 @@ fn test_named_override() {
 /// Test early exit propagation with a non-unit Break type.
 #[test]
 fn test_early_exit() {
-    #[derive(Default)]
     struct Mismatch;
+    impl PartialEqMismatch for Mismatch {
+        fn unequal() -> Self {
+            Self
+        }
+    }
 
     #[derive(VisitTwo)]
     #[visit_two(drive(MyList, MyNode, for<T> Box<T>))]
