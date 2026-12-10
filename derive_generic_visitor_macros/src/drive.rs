@@ -157,6 +157,7 @@ pub fn impl_drive_two(input: DeriveInput) -> Result<TokenStream> {
     let visit_two_trait: Path = parse_quote!( #crate_path::VisitTwo );
     let drive_two_trait: Path = parse_quote!( #crate_path::DriveTwo );
 
+    let discriminant = enum_discriminant(&input)?;
     let input = MyTypeDecl::from_derive_input(&input)?;
 
     let name = &input.ident;
@@ -177,7 +178,7 @@ pub fn impl_drive_two(input: DeriveInput) -> Result<TokenStream> {
     let where_clause = generics.make_where_clause();
     where_clause
         .predicates
-        .push(parse_quote!(#visitor_param: #visitor_trait<Break: Default>));
+        .push(parse_quote!(#visitor_param: #visitor_trait));
 
     let mut need_visit_type = |f: &MyField| {
         let field_ty = &f.ty;
@@ -219,10 +220,22 @@ pub fn impl_drive_two(input: DeriveInput) -> Result<TokenStream> {
                 })
                 .collect();
             // For enums with non-skipped variants, add a catch-all arm that breaks on mismatch.
-            let catch_all = if has_non_skipped {
-                quote! { _ => { return #control_flow::Break(Default::default()); } }
-            } else {
+            let catch_all = if has_non_skipped && variants.len() > 1 {
+                where_clause
+                    .predicates
+                    .push(parse_quote!(#visitor_param::Break: #crate_path::OrdMismatch));
+                quote! {
+                    _ => {
+                        let discriminant = #discriminant;
+                        return #crate_path::OrdMismatch::from_ordering(
+                            discriminant(self).cmp(&discriminant(other))
+                        );
+                    }
+                }
+            } else if !has_non_skipped {
                 quote! { _ => {} }
+            } else {
+                quote!()
             };
             quote! {
                 match (self, other) {
@@ -246,6 +259,59 @@ pub fn impl_drive_two(input: DeriveInput) -> Result<TokenStream> {
             }
         }
     })
+}
+
+/// Generate a variant-to-integer mapping that matches what the `Ord` derive does. This emulates
+/// what the `discriminant_value` intrinsic returns, which we can't call if we want to compile on
+/// stable Rust.
+fn enum_discriminant(input: &DeriveInput) -> Result<TokenStream> {
+    let syn::Data::Enum(data) = &input.data else {
+        return Ok(quote!());
+    };
+    let mut repr: Ident = parse_quote!(isize);
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("repr")) {
+        let hints = attr.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        )?;
+        for hint in hints {
+            if let Some(id) = hint.path().get_ident() {
+                if matches!(
+                    id.to_string().as_str(),
+                    "u8" | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                ) {
+                    repr = id.clone();
+                }
+            }
+        }
+    }
+    let mut base = quote!(0);
+    let mut base_index = 0;
+    let arms = data.variants.iter().enumerate().map(|(index, variant)| {
+        if let Some((_, expr)) = &variant.discriminant {
+            base = quote!(#expr);
+            base_index = index;
+        }
+        let name = &variant.ident;
+        let offset = index - base_index;
+        quote! {
+            Self::#name { .. } => const {
+                // A signed repr can fit both discriminants even if their distance
+                // exceeds its positive range (e.g. -128 through 127 for i8).
+                ::core::primitive::#repr::wrapping_add(#base, #offset as ::core::primitive::#repr)
+            },
+        }
+    });
+    Ok(quote!(|value: &Self| -> ::core::primitive::#repr { match value { #(#arms)* } }))
 }
 
 /// Generate a match arm for `(self, other)` that destructures both values and visits fields pairwise.

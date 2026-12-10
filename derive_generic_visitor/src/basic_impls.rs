@@ -1,5 +1,49 @@
 use crate::*;
 
+/// If a type can be used to indicate a mismatch, it can also handle a mismatch that has extra
+/// information by discarding that extra information.
+impl<T: PartialEqMismatch> PartialOrdMismatch for T {
+    fn from_partial_ordering(order: Option<Ordering>) -> ControlFlow<Self> {
+        if order == Some(Ordering::Equal) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(Self::unequal())
+        }
+    }
+}
+
+/// If a type can be used to indicate a mismatch with partial order information, it can also be
+/// used in the total order case.
+impl<T: PartialOrdMismatch> OrdMismatch for T {
+    fn from_ordering(order: Ordering) -> ControlFlow<Self> {
+        Self::from_partial_ordering(Some(order))
+    }
+}
+
+impl PartialEqMismatch for () {
+    fn unequal() {}
+}
+
+impl PartialOrdMismatch for Option<Ordering> {
+    fn from_partial_ordering(order: Self) -> ControlFlow<Self> {
+        if order == Some(Ordering::Equal) {
+            Continue(())
+        } else {
+            Break(order)
+        }
+    }
+}
+
+impl OrdMismatch for Ordering {
+    fn from_ordering(order: Self) -> ControlFlow<Self> {
+        if order == Ordering::Equal {
+            Continue(())
+        } else {
+            Break(order)
+        }
+    }
+}
+
 impl<'s, T: ?Sized, V> Drive<'s, V> for Box<T>
 where
     V: Visit<'s, T>,
@@ -143,12 +187,16 @@ impl<'s, A, B, V: VisitMut<'s, A> + VisitMut<'s, B>> DriveMut<'s, V> for Result<
         Continue(())
     }
 }
-impl<'s, A, B, V: VisitTwo<'s, A> + VisitTwo<'s, B>> DriveTwo<'s, V> for Result<A, B> {
+impl<'s, A, B, V: VisitTwo<'s, A> + VisitTwo<'s, B>> DriveTwo<'s, V> for Result<A, B>
+where
+    V::Break: OrdMismatch,
+{
     fn drive_two_inner(&'s self, other: &'s Self, v: &mut V) -> ControlFlow<V::Break> {
         match (self, other) {
             (Ok(x), Ok(y)) => v.visit(x, y),
             (Err(x), Err(y)) => v.visit(x, y),
-            _ => Break(Default::default()),
+            (Ok(_), Err(_)) => V::Break::from_ordering(Ordering::Less),
+            (Err(_), Ok(_)) => V::Break::from_ordering(Ordering::Greater),
         }
     }
 }
@@ -183,15 +231,6 @@ macro_rules! iter_impl {
                     Continue(())
                 }
             }
-            impl<'s, $($param_or_const $($const_ident : $const_ty)?,)* V> DriveTwo<'s, V> for $ty
-            where
-                V: Visitor,
-                V: VisitTwo<'s, $iter_ty>,
-            {
-                fn drive_two_inner(&'s self, other: &'s Self, v: &mut V) -> ControlFlow<V::Break> {
-                    crate::drive_iter_two(self, other, v)
-                }
-            }
         };
     }
 iter_impl!(<T> Vec<T>, iter(T), iter_mut(T));
@@ -199,13 +238,29 @@ iter_impl!(<T> Option<T>, iter(T), iter_mut(T));
 iter_impl!(<T, const N: usize> [T; N], iter(T), iter_mut(T));
 iter_impl!(<T> [T], iter(T), iter_mut(T));
 
+macro_rules! variable_length_drive_two {
+    ($($ty:ty),*) => {$(
+        impl<'s, T, V: VisitTwo<'s, T, Break: OrdMismatch>> DriveTwo<'s, V> for $ty {
+            fn drive_two_inner(&'s self, other: &'s Self, v: &mut V) -> ControlFlow<V::Break> {
+                crate::drive_iter_two(self, other, v)
+            }
+        }
+    )*};
+}
+variable_length_drive_two!(Vec<T>, Option<T>, [T]);
+
+impl<'s, T, const N: usize, V: VisitTwo<'s, T>> DriveTwo<'s, V> for [T; N] {
+    fn drive_two_inner(&'s self, other: &'s Self, v: &mut V) -> ControlFlow<V::Break> {
+        for (x, y) in self.iter().zip(other) {
+            v.visit(x, y)?;
+        }
+        Continue(())
+    }
+}
+
 // Make an impl for a type without contents to visit.
 macro_rules! leaf_impl {
-    ($ty:ty, $($rest:tt)*) => {
-        leaf_impl!($ty);
-        leaf_impl!($($rest)*);
-    };
-    ($ty:ty) => {
+    ($($ty:ty),+) => {$(
         impl<'s, V: Visitor> Drive<'s, V> for $ty {
             fn drive_inner(&'s self, _: &mut V) -> ControlFlow<V::Break> {
                 Continue(())
@@ -216,19 +271,28 @@ macro_rules! leaf_impl {
                 Continue(())
             }
         }
-        impl<'s, V: Visitor<Break: Default>> DriveTwo<'s, V> for $ty {
+    )+};
+}
+
+macro_rules! comparison_leaves {
+    ($bound:ident, $convert:ident, $cmp:ident; $($ty:ty),+) => {
+        leaf_impl!($($ty),+);
+        $(impl<'s, V: Visitor<Break: $bound>> DriveTwo<'s, V> for $ty {
             fn drive_two_inner(&'s self, other: &'s Self, _: &mut V) -> ControlFlow<V::Break> {
-                if self == other {
-                    Continue(())
-                } else {
-                    Break(Default::default())
-                }
+                V::Break::$convert(self.$cmp(other))
             }
-        }
+        })+
     };
 }
-leaf_impl!(bool, char, u8, u16, u32, u64, u128, usize);
-leaf_impl!(i8, i16, i32, i64, i128, isize);
-leaf_impl!((), String);
+comparison_leaves!(OrdMismatch, from_ordering, cmp; bool, char, u8, u16, u32, u64, u128, usize,
+    i8, i16, i32, i64, i128, isize, String);
 #[cfg(feature = "extra_impls")]
-leaf_impl!(ustr::Ustr);
+comparison_leaves!(OrdMismatch, from_ordering, cmp; ustr::Ustr);
+comparison_leaves!(PartialOrdMismatch, from_partial_ordering, partial_cmp; f32, f64);
+
+leaf_impl!(());
+impl<'s, V: Visitor> DriveTwo<'s, V> for () {
+    fn drive_two_inner(&'s self, _: &'s Self, _: &mut V) -> ControlFlow<V::Break> {
+        Continue(())
+    }
+}
